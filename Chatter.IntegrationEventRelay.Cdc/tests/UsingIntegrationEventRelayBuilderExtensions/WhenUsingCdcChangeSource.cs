@@ -2,10 +2,12 @@ using Chatter.CQRS.DependencyInjection;
 using Chatter.CQRS.Events;
 using Chatter.IntegrationEventRelay.Cdc.Extensions;
 using Chatter.IntegrationEventRelay.Cdc.Polling;
+using Chatter.IntegrationEventRelay.Core;
 using Chatter.IntegrationEventRelay.Core.Abstractions;
 using Chatter.IntegrationEventRelay.Core.Builder;
 using Chatter.IntegrationEventRelay.Core.Configuration;
 using Chatter.IntegrationEventRelay.Core.Processing;
+using Chatter.IntegrationEventRelay.Core.Tests.TestContext.Core.Configuration;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -300,6 +302,19 @@ namespace Chatter.IntegrationEventRelay.Cdc.Tests.UsingIntegrationEventRelayBuil
         }
 
         [Fact]
+        public void MustCloseThePollerOverASourceEventTypeWithoutReflection()
+        {
+            Source("fakedb-cdc");
+            var mapping = Mapping("fakedb-cdc", sourceEventType: typeof(MessageRow));
+            EventMappingConfigurationItemCreator.AttachEventMapping(mapping);
+            Map(mapping);
+
+            Use();
+
+            Assert.IsType<CdcCapturePoller<MessageRow>>(Assert.Single(Pollers()));
+        }
+
+        [Fact]
         public void MustReturnTheSameBuilder()
         {
             var builder = new FakeRelayBuilder(_services, _configuration);
@@ -341,6 +356,7 @@ namespace Chatter.IntegrationEventRelay.Cdc.Tests.UsingIntegrationEventRelayBuil
             => new ConfigurationBuilder().AddInMemoryCollection((settings ?? new()).ToDictionary(s => $"Section:{s.Key}", s => s.Value)).Build().GetSection("Section");
 
         public class Row { }
+        public class MessageRow : ISourceEvent { }
         public class AnotherRow { }
         public class RowWithoutParameterlessConstructor
         {

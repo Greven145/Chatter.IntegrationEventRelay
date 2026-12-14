@@ -40,13 +40,12 @@ public class MappingStartupCheck : IRelayStartupCheck
 			if (missing != ChangeSourceCapabilities.None)
 				yield return $"{description} requires capabilities '{missing}' that source '{sourceName}' of type '{source.Type}' doesn't provide.";
 
-			if (mapping.SourceEventType is null || mapping.IntegrationEventType is null)
+			if (mapping.EventMapping is not { } eventMapping)
 				continue;
 
-			var mapperType = GetMapperInterface(mapping.SourceChangeType).MakeGenericType(mapping.SourceEventType, mapping.IntegrationEventType);
-			var mapperCount = services.GetServices(mapperType).Count();
+			var mapperCount = eventMapping.CountMappers(services, mapping.SourceChangeType);
 			if (mapperCount != 1)
-				yield return $"{description} needs exactly one implementation of '{Format(mapperType)}', found {mapperCount}.";
+				yield return $"{description} needs exactly one implementation of '{FormatMapper(mapping.SourceChangeType, eventMapping)}', found {mapperCount}.";
 		}
 	}
 
@@ -60,6 +59,12 @@ public class MappingStartupCheck : IRelayStartupCheck
 
 	private static string Describe(EventMappingConfigurationItem mapping)
 		=> $"Mapping of {mapping.SourceChangeType} on table '{mapping.TableName}' from '{mapping.SourceEventTypeName}' to '{mapping.IntegrationEventTypeName}'";
+
+	private static string FormatMapper(RowOperation operation, EventMapping mapping)
+	{
+		var name = GetMapperInterface(operation).Name;
+		return $"{name[..name.IndexOf('`')]}<{Format(mapping.SourceType)}, {Format(mapping.IntegrationEventType)}>";
+	}
 
 	private static string Format(Type type)
 		=> type.IsGenericType

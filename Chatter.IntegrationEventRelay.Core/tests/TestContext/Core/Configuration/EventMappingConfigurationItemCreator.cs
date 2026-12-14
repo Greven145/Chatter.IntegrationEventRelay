@@ -52,6 +52,7 @@ public class EventMappingConfigurationItemCreator : MockCreator<EventMappingConf
     {
         Mock.SourceEventType = type;
         Mock.SourceEventTypeName = type.FullName;
+        AttachEventMapping(Mock);
         return this;
     }
 
@@ -59,7 +60,15 @@ public class EventMappingConfigurationItemCreator : MockCreator<EventMappingConf
     {
         Mock.IntegrationEventType = type;
         Mock.IntegrationEventTypeName = type.FullName;
+        AttachEventMapping(Mock);
         return this;
+    }
+
+    /// <summary>As AddIntegrationEventRelay does, for tests that hand an item straight to a change source or startup check.</summary>
+    public static void AttachEventMapping(EventMappingConfigurationItem item)
+    {
+        if (item.SourceEventType is { IsClass: true } source && item.IntegrationEventType is { IsClass: true } integrationEvent && typeof(global::Chatter.CQRS.Events.IEvent).IsAssignableFrom(integrationEvent))
+            item.EventMapping = global::Chatter.IntegrationEventRelay.Core.Extensions.ChatterBuilderExtensions.CreateEventMapping(source, integrationEvent);
     }
 
 

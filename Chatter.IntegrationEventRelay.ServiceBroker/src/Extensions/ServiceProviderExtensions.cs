@@ -17,7 +17,8 @@ public static class ServiceProviderExtensions
 		foreach (var feed in provider.GetServices<ServiceBrokerFeed>())
 		{
 			// No context capture, so the obsolete sync wrapper can't deadlock a single-threaded SynchronizationContext
-			await provider.UseChangeFeedSqlMigrationsAsync(feed.SourceEventType, cancellationToken).ConfigureAwait(false);
+			var migrate = feed.Migrate ?? throw new InvalidOperationException($"The feed for '{feed.SourceEventType.FullName}' wasn't added by UseServiceBrokerChangeSource.");
+			await migrate(provider, cancellationToken).ConfigureAwait(false);
 		}
 
 		return provider;

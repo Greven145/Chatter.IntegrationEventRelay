@@ -1,6 +1,7 @@
 using Chatter.IntegrationEventRelay.Core.Abstractions;
 using Chatter.IntegrationEventRelay.Cdc.Sql;
 using Microsoft.Extensions.Logging;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -13,7 +14,7 @@ namespace Chatter.IntegrationEventRelay.Cdc.Reading;
 /// Turns CDC change rows into <see cref="RowChange{TSource}"/>s: captured columns set the <typeparamref name="TSource"/>
 /// properties of the same name (ignoring case), and an update's before and after images become one update.
 /// </summary>
-internal sealed class CdcRowReader<TSource> where TSource : class, new()
+internal sealed class CdcRowReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TSource> where TSource : class, new()
 {
 	private readonly IReadOnlyDictionary<string, PropertyInfo> _properties;
 	private readonly ILogger _logger;
@@ -108,7 +109,7 @@ internal sealed class CdcRowReader<TSource> where TSource : class, new()
 		if (keyColumns.Count == 0)
 			return null;
 
-		var key = JsonSerializer.Serialize(keyColumns.Select(c => row.Columns.TryGetValue(c, out var value) ? value : null));
+		var key = JsonSerializer.Serialize(keyColumns.Select(c => row.Columns.TryGetValue(c, out var value) ? value : null).ToArray(), CdcJson.Keys.GetTypeInfo(typeof(object[])));
 		return key.Length <= MaxRowKeyLength ? key : $"sha256:{System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))}";
 	}
 
@@ -140,6 +141,7 @@ internal sealed class CdcRowReader<TSource> where TSource : class, new()
 		return value;
 	}
 
+	[UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "Only a value type is created, and a value type's default needs no constructor.")]
 	internal static object? Convert(object? value, Type targetType, out bool defaulted)
 	{
 		defaulted = false;

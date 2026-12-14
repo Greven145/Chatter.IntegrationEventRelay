@@ -5,7 +5,10 @@ using Chatter.IntegrationEventRelay.Core.Abstractions;
 using Chatter.IntegrationEventRelay.Core.Processing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Chatter.IntegrationEventRelay.Cdc.Polling;
 
@@ -17,7 +20,7 @@ namespace Chatter.IntegrationEventRelay.Cdc.Polling;
 /// A failed batch is retried with backoff and nothing after it is published, so ordering holds; it isn't checkpointed,
 /// so every change in it is published at least once.
 /// </remarks>
-internal sealed class CdcCapturePoller<TSource> : ICdcCapturePoller where TSource : class, new()
+internal sealed class CdcCapturePoller<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TSource> : ICdcCapturePoller where TSource : class, new()
 {
 	private readonly ICdcQueries _queries;
 	private readonly ICdcCheckpointStore _checkpoints;
@@ -27,6 +30,8 @@ internal sealed class CdcCapturePoller<TSource> : ICdcCapturePoller where TSourc
 	private readonly TimeProvider _timeProvider;
 	private readonly ILogger<CdcCapturePoller<TSource>> _logger;
 	private readonly CdcRowReader<TSource> _reader;
+	private readonly JsonSerializerOptions _json;
+	private JsonTypeInfo<TSource>? _sourceJson;
 	private readonly Dictionary<string, int> _attempts = new(StringComparer.Ordinal);
 	private ICdcLease? _lease;
 	private int _batchParked;
@@ -34,7 +39,7 @@ internal sealed class CdcCapturePoller<TSource> : ICdcCapturePoller where TSourc
 	private IReadOnlyList<string>? _keyColumns;
 
 	public CdcCapturePoller(CdcCapture capture, ICdcQueries queries, ICdcCheckpointStore checkpoints, ICdcParkedChangeStore parked, ICdcLeaseFactory leases,
-		IServiceScopeFactory scopeFactory, TimeProvider timeProvider, ILogger<CdcCapturePoller<TSource>> logger)
+		IServiceScopeFactory scopeFactory, TimeProvider timeProvider, ILogger<CdcCapturePoller<TSource>> logger, JsonSerializerOptions? json = null)
 	{
 		Capture = capture ?? throw new ArgumentNullException(nameof(capture));
 		_queries = queries ?? throw new ArgumentNullException(nameof(queries));
@@ -45,6 +50,7 @@ internal sealed class CdcCapturePoller<TSource> : ICdcCapturePoller where TSourc
 		_timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 		_logger = logger ?? throw new ArgumentNullException(nameof(logger));
 		_reader = new CdcRowReader<TSource>(logger);
+		_json = json ?? CdcJson.Keys;
 	}
 
 	public CdcCapture Capture { get; }
@@ -394,7 +400,7 @@ internal sealed class CdcCapturePoller<TSource> : ICdcCapturePoller where TSourc
 			change.Change.Operation.ToString(),
 			change.Change.Position!.Value,
 			change.Change.CommittedAt,
-			JsonSerializer.Serialize(new ParkedPayload(change.Change.OldValue, change.Change.NewValue)),
+			SerializePayload(change.Change.OldValue, change.Change.NewValue),
 			error,
 			attempts), cancellationToken);
 	}
@@ -444,7 +450,7 @@ internal sealed class CdcCapturePoller<TSource> : ICdcCapturePoller where TSourc
 	private RowChange<TSource> ToRowChange(ParkedChange change)
 	{
 		var operation = Enum.Parse<RowOperation>(change.Operation);
-		var payload = JsonSerializer.Deserialize<ParkedPayload>(change.Payload)
+		var payload = DeserializePayload(change.Payload)
 			?? throw new InvalidOperationException($"Parked change {change.Id} has no payload.");
 		var cdcOperation = operation switch
 		{
@@ -472,6 +478,23 @@ internal sealed class CdcCapturePoller<TSource> : ICdcCapturePoller where TSourc
 	}
 
 	private sealed record ParkedPayload(TSource? OldValue, TSource NewValue);
+
+	// Written by hand, as the shape of ParkedPayload, so only TSource needs JSON metadata
+	private string SerializePayload(TSource? oldValue, TSource newValue)
+		=> JsonSerializer.Serialize(new JsonObject
+		{
+			[nameof(ParkedPayload.OldValue)] = oldValue is null ? null : JsonSerializer.SerializeToNode(oldValue, SourceJson),
+			[nameof(ParkedPayload.NewValue)] = JsonSerializer.SerializeToNode(newValue, SourceJson)
+		}, CdcJsonContext.Default.JsonObject);
+
+	private ParkedPayload? DeserializePayload(string payload)
+	{
+		if (JsonNode.Parse(payload) is not JsonObject json)
+			return null;
+		return new ParkedPayload(json[nameof(ParkedPayload.OldValue)].Deserialize(SourceJson), json[nameof(ParkedPayload.NewValue)].Deserialize(SourceJson)!);
+	}
+
+	private JsonTypeInfo<TSource> SourceJson => _sourceJson ??= (JsonTypeInfo<TSource>)_json.GetTypeInfo(typeof(TSource));
 
 	/// <summary>
 	/// Once per poller: checks the capture instance captures the configured table (it may belong to another table, for

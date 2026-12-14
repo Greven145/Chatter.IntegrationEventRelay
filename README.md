@@ -44,6 +44,7 @@ Relays changes to a legacy SQL Server database's tables to message broker infras
   - [Dead letters](#dead-letters)
   - [Removing SqlChangeFeed's objects](#removing-sqlchangefeeds-objects)
   - [Switching limitations](#switching-limitations)
+- [Native AOT and trimming](#native-aot-and-trimming)
 - [Running this repo locally](#running-this-repo-locally)
   - [Change sources in the demo](#change-sources-in-the-demo)
   - [Service Bus emulator](#service-bus-emulator)
@@ -584,6 +585,33 @@ Leave the message type `//Chatter/BrokeredMessage` and the contract `//Chatter`:
 - While the table is on CDC, anything that re-creates or re-enables SqlChangeFeed's trigger (a dacpac or migration that deploys it, or the relay's `UseChangeFeedSqlMigrationsAsync()` with the table's mappings on SQL Service Broker after the table's columns changed) makes both sources relay the table's changes. Leave the trigger out of such deployments, or remove SqlChangeFeed's objects for good.
 - While either script runs, don't deploy the relay or SqlChangeFeed migrations for the table, and don't change its SqlChangeFeed services, queues, dead-letter queues or procedures. The scripts read the table's triggers before they lock the table, so a trigger created in between isn't switched: `switch-to-cdc.sql` leaves it enabled, so both sources relay its event type's changes, and `switch-to-service-broker.sql` leaves it disabled, so nobody does. The table lock doesn't hold off changes to SqlChangeFeed's services, queues, dead-letter queues or procedures, which aren't the table's.
 - Disabling CDC on the table after switching back stays manual (`sys.sp_cdc_disable_table`).
+
+## Native AOT and trimming
+
+`AddIntegrationEventRelay()` scans assemblies for mappers and loads source and integration event types by name with reflection, so it does not work in trimmed or Native AOT apps. Register each mapper instead:
+
+```csharp
+.AddIntegrationEventRelay(m => m
+    .Add<OrderChangedEvent, OrderShippedEvent, OrderShippedMapper>())
+    .UseServiceBrokerChangeSource();
+```
+
+- `Add` registers the mapper for each operation it implements (`IMapSourceInsertToIntegrationEvent`, `IMapSourceUpdateToIntegrationEvent`, `IMapSourceDeleteToIntegrationEvent`).
+- `SourceEventTypeName` and `IntegrationEventTypeName` in configuration resolve only to types passed to `Add`. A mapping with no registered mapper fails at startup.
+- A source event type must have a public parameterless constructor.
+- The CDC change source stores parked rows as JSON. A CDC source with the `ParkRow` error policy needs JSON metadata for its source event types. Pass a `JsonSerializerContext` that declares them:
+
+```csharp
+[JsonSerializable(typeof(OrderChangedEvent))]
+internal partial class RelayJsonContext : JsonSerializerContext { }
+
+// ...
+    .UseCdcChangeSource(RelayJsonContext.Default);
+```
+
+A `ParkRow` source without that metadata fails at startup when reflection-based serialization is off.
+
+> **Note:** The relay depends on Chatter packages. Your app is only free of trim warnings once those packages are also trim-safe.
 
 ## Running this repo locally
 
