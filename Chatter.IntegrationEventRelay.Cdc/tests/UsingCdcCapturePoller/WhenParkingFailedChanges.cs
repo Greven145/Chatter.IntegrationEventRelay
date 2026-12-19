@@ -52,6 +52,17 @@ namespace Chatter.IntegrationEventRelay.Cdc.Tests.UsingCdcCapturePoller
         }
 
         [Fact]
+        public async Task MustStoreThePayloadAsAnObjectOfTheOldAndNewValue()
+        {
+            Change(2, "poison");
+
+            await PollUntilSuccessAsync();
+
+            var row = Assert.Single(Parked.Changes);
+            Assert.Equal("{\"OldValue\":{\"Id\":2,\"Name\":\"before\"},\"NewValue\":{\"Id\":2,\"Name\":\"poison\"}}", row.Payload);
+        }
+
+        [Fact]
         public async Task MustParkLaterChangesToTheSameRowBehindIt()
         {
             Change(2, "poison");

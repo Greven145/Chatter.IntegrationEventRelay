@@ -2,11 +2,17 @@ using Chatter.IntegrationEventRelay.Cdc.Polling;
 using Chatter.IntegrationEventRelay.Cdc.Sql;
 using Chatter.IntegrationEventRelay.Core.Abstractions;
 using Chatter.IntegrationEventRelay.Core.Builder;
+using Chatter.CQRS;
 using Chatter.IntegrationEventRelay.Core.Configuration;
+using Chatter.IntegrationEventRelay.Core.Mapping;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
+using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Chatter.IntegrationEventRelay.Cdc.Extensions;
 
@@ -38,8 +44,26 @@ public static class IntegrationEventRelayBuilderExtensions
 	/// receive transaction, so Chatter's outbox isn't supported.
 	/// </remarks>
 	public static IIntegrationEventRelayBuilder UseCdcChangeSource(this IIntegrationEventRelayBuilder builder, Action<CdcSourceOptions>? configure = null)
+		=> builder.AddCdcChangeSource(null, configure);
+
+	/// <summary>
+	/// As <see cref="UseCdcChangeSource(IIntegrationEventRelayBuilder, Action{CdcSourceOptions}?)"/>, with JSON metadata for
+	/// source event types.
+	/// </summary>
+	/// <param name="sourceEventJson">
+	/// JSON metadata for the source event types, such as a <c>JsonSerializerContext</c>. A source with the <c>ParkRow</c>
+	/// error policy stores parked rows as JSON, so under Native AOT, or with reflection-based serialization off, it must
+	/// cover every source event type such a source captures.
+	/// </param>
+	public static IIntegrationEventRelayBuilder UseCdcChangeSource(this IIntegrationEventRelayBuilder builder, IJsonTypeInfoResolver sourceEventJson, Action<CdcSourceOptions>? configure = null)
+		=> builder.AddCdcChangeSource(sourceEventJson ?? throw new ArgumentNullException(nameof(sourceEventJson)), configure);
+
+	[UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Only mappings added by the AddIntegrationEventRelay overloads that scan, which require unreferenced code, lack a SourceEventType.")]
+	[UnconditionalSuppressMessage("AOT", "IL3050", Justification = "As above, for dynamic code.")]
+	private static IIntegrationEventRelayBuilder AddCdcChangeSource(this IIntegrationEventRelayBuilder builder, IJsonTypeInfoResolver? sourceEventJson, Action<CdcSourceOptions>? configure)
 	{
 		var configuration = builder.Configuration;
+		var json = CdcJson.Create(sourceEventJson);
 		var mappings = configuration.GetMappingsForSourceType(CdcChangeSource.SourceType).ToList();
 		if (mappings.Count > 0)
 			_ = SqlIdentifier.Quote(configuration.Schema); // fail now, not when the first poller starts
@@ -65,18 +89,19 @@ public static class IntegrationEventRelayBuilderExtensions
 					$"({string.Join("; ", target.Select(t => $"'{t.SourceEventType.FullName}' from table '{t.Table}'"))}). Map each capture instance to one source event type.");
 
 			var sourceEventType = first.SourceEventType;
-			if (sourceEventType.IsAbstract || sourceEventType.GetConstructor(Type.EmptyTypes) is null)
-				throw new ArgumentException($"Source event type '{sourceEventType.FullName}' is captured by CDC, so it must be a concrete class with a public parameterless constructor.");
-
 			var options = GetOptions(configuration, first.SourceName, configure);
 			var capture = new CdcCapture(first.SourceName, first.CaptureInstance, first.Table, sourceEventType, options);
 			var connectionString = first.ConnectionString;
 			var schema = configuration.Schema;
-			var pollerType = typeof(CdcCapturePoller<>).MakeGenericType(sourceEventType);
+
+			if (options.ErrorPolicy == CdcErrorPolicy.ParkRow)
+				CheckJson(json, sourceEventType, first.SourceName);
 
 			builder.Services.AddSingleton(new CdcMigrationTarget(connectionString, schema, first.TableSchema, first.Table.Name, first.CaptureInstance));
-			builder.Services.AddSingleton(sp => (ICdcCapturePoller)ActivatorUtilities.CreateInstance(sp, pollerType,
-				capture, (ICdcQueries)new SqlCdcQueries(connectionString), (ICdcCheckpointStore)new SqlCheckpointStore(connectionString, schema), (ICdcParkedChangeStore)new SqlParkedChangeStore(connectionString, schema), (ICdcLeaseFactory)new SqlAppLockLeaseFactory(connectionString)));
+			if (first.SourceEvent is { } source)
+				source.Accept(new PollerRegistrar(builder.Services, capture, connectionString, schema, json));
+			else
+				AddScannedPoller(builder.Services, capture, connectionString, schema, json);
 		}
 
 		return builder;
@@ -88,6 +113,40 @@ public static class IntegrationEventRelayBuilderExtensions
 	/// table name, whose mappings name the same database or leave either unnamed (for example dbo.Orders and
 	/// archive.Orders, or one table in two databases without DatabaseName), would each publish the other's mappings.
 	/// </summary>
+	private sealed class PollerRegistrar(IServiceCollection services, CdcCapture capture, string connectionString, string schema, JsonSerializerOptions json) : ISourceEventTypeVisitor
+	{
+		public void Visit<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TSource>() where TSource : class, IMessage, new()
+			=> services.AddSingleton<ICdcCapturePoller>(sp => new CdcCapturePoller<TSource>(capture, new SqlCdcQueries(connectionString), new SqlCheckpointStore(connectionString, schema),
+				new SqlParkedChangeStore(connectionString, schema), new SqlAppLockLeaseFactory(connectionString), sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<TimeProvider>(),
+				sp.GetRequiredService<ILogger<CdcCapturePoller<TSource>>>(), json));
+	}
+
+	[RequiresUnreferencedCode("Closes the poller over a scanned source event type.")]
+	[RequiresDynamicCode("Closes the poller over a scanned source event type.")]
+	private static void AddScannedPoller(IServiceCollection services, CdcCapture capture, string connectionString, string schema, JsonSerializerOptions json)
+	{
+		var sourceEventType = capture.SourceEventType;
+		if (sourceEventType.IsAbstract || sourceEventType.GetConstructor(Type.EmptyTypes) is null)
+			throw new ArgumentException($"Source event type '{sourceEventType.FullName}' is captured by CDC, so it must be a concrete class with a public parameterless constructor.");
+
+		var pollerType = typeof(CdcCapturePoller<>).MakeGenericType(sourceEventType);
+		services.AddSingleton(sp => (ICdcCapturePoller)ActivatorUtilities.CreateInstance(sp, pollerType,
+			capture, (ICdcQueries)new SqlCdcQueries(connectionString), (ICdcCheckpointStore)new SqlCheckpointStore(connectionString, schema), (ICdcParkedChangeStore)new SqlParkedChangeStore(connectionString, schema), (ICdcLeaseFactory)new SqlAppLockLeaseFactory(connectionString), json));
+	}
+
+	private static void CheckJson(JsonSerializerOptions json, Type sourceEventType, string sourceName)
+	{
+		try
+		{
+			_ = json.GetTypeInfo(sourceEventType);
+		}
+		catch (NotSupportedException e)
+		{
+			throw new ArgumentException($"CDC source '{sourceName}' parks rows as JSON, but there's no JSON metadata for source event type '{sourceEventType.FullName}'. " +
+				"Pass a JsonSerializerContext that declares it to UseCdcChangeSource.", e);
+		}
+	}
+
 	private static void RejectIndistinguishableCaptures(IEnumerable<CaptureTarget> targets)
 	{
 		foreach (var group in targets.GroupBy(t => (Source: t.SourceName.ToUpperInvariant(), t.SourceEventType, Table: t.Table.Name.ToUpperInvariant())))
@@ -111,8 +170,8 @@ public static class IntegrationEventRelayBuilderExtensions
 	private static CdcSourceOptions GetOptions(EventMappingConfiguration configuration, string sourceName, Action<CdcSourceOptions>? configure)
 	{
 		var options = new CdcSourceOptions();
-		if (configuration.Sources.TryGetValue(sourceName, out var source))
-			source.Section?.Bind(options);
+		if (configuration.Sources.TryGetValue(sourceName, out var source) && source.Section is { } section)
+			section.Bind(options);
 		configure?.Invoke(options);
 
 		var problems = options.Validate().ToList();
@@ -154,10 +213,10 @@ public static class IntegrationEventRelayBuilderExtensions
 		if (captureInstance.Length > MaxCaptureInstanceLength)
 			throw new ArgumentException($"Capture instance name '{captureInstance}' is longer than {MaxCaptureInstanceLength} characters, SQL Server's limit for capture instances; set a shorter '{CaptureInstanceKey}' on the mapping.");
 
-		return new CaptureTarget(sourceName, captureInstance, sourceEventType, connectionString, tableSchema, string.IsNullOrWhiteSpace(mapping.DatabaseName) ? null : mapping.DatabaseName,
+		return new CaptureTarget(sourceName, captureInstance, sourceEventType, mapping.GetSourceEvent(), connectionString, tableSchema, string.IsNullOrWhiteSpace(mapping.DatabaseName) ? null : mapping.DatabaseName,
 			new SourceTable(mapping.TableName, tableSchema, string.IsNullOrWhiteSpace(databaseName) ? null : databaseName));
 	}
 
 	/// <param name="MappingDatabase">The mapping's own DatabaseName, as the processor matches it; null when it names none.</param>
-	private sealed record CaptureTarget(string SourceName, string CaptureInstance, Type SourceEventType, string ConnectionString, string TableSchema, string? MappingDatabase, SourceTable Table);
+	private sealed record CaptureTarget(string SourceName, string CaptureInstance, Type SourceEventType, SourceEventType? SourceEvent, string ConnectionString, string TableSchema, string? MappingDatabase, SourceTable Table);
 }

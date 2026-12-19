@@ -184,6 +184,17 @@ namespace Chatter.IntegrationEventRelay.ServiceBroker.Tests.Extensions.UsingInte
         }
 
         [Fact]
+        public void MustThrowWhenASourceEventTypeHasNoParameterlessConstructor()
+        {
+            var configuration = Context.Configuration().EventMappingConfiguration
+                .WithConnectionString(ConnectionString)
+                .WithMappings(Mapping(sourceEventType: typeof(NoDefaultConstructorSourceEvent)));
+
+            var e = Assert.Throws<ArgumentException>(() => Use(configuration));
+            Assert.Contains("parameterless constructor", e.Message);
+        }
+
+        [Fact]
         public void MustThrowIfNullConnectionStringIsSupplied()
         {
             var mappings = Context.Configuration().EventMappingConfiguration
@@ -334,6 +345,7 @@ namespace Chatter.IntegrationEventRelay.ServiceBroker.Tests.Extensions.UsingInte
         public class FakeSourceEvent : ISourceEvent { }
         public class AnotherFakeSourceEvent : ISourceEvent { }
         public class PlainSourceEvent { }
+        public class NoDefaultConstructorSourceEvent(int id) : ISourceEvent { public int Id { get; } = id; }
         public class FakeEvent : IEvent { }
         public class AnotherFakeEvent : IEvent { }
     }

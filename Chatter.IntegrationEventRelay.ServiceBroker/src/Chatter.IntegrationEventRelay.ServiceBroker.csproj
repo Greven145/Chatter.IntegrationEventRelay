@@ -14,6 +14,7 @@
     <PackageTags>.net;message broker;events;domain event;integration event;sql service broker;Chatter</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <IsPackable>true</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
 
   <ItemGroup>

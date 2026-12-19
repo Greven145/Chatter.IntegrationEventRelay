@@ -14,12 +14,18 @@
     <PackageTags>.net;message broker;events;domain event;integration event;Chatter</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <IsPackable>true</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableConfigurationBindingGenerator>true</EnableConfigurationBindingGenerator>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="Chatter.CQRS" Version="0.21.0" />
     <PackageReference Include="Chatter.MessageBrokers" Version="0.35.3" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.12" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Chatter.IntegrationEventRelay.Core.Tests" />
   </ItemGroup>
 
 </Project>

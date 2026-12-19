@@ -1,4 +1,5 @@
 ﻿using Chatter.IntegrationEventRelay.Core.Abstractions;
+using Chatter.IntegrationEventRelay.Core.Mapping;
 using Microsoft.Extensions.Configuration;
 using System.ComponentModel.DataAnnotations;
 
@@ -36,6 +37,16 @@ public class EventMappingConfigurationItem
     /// The type that changes to <see cref="TableName"/> will be relayed to messaging infrastructure as an integration event.
     /// </summary>
     public Type? IntegrationEventType { get; set; } = null;
+
+    /// <summary>
+    /// The source event type as a type argument, for change sources. Set when the source event type was registered
+    /// with <see cref="IntegrationEventMappers"/>, or when scanning found it to be a class with a public parameterless
+    /// constructor that implements <see cref="Chatter.CQRS.IMessage"/>.
+    /// </summary>
+    public SourceEventType? GetSourceEvent() => EventMapping?.Source;
+
+    // A field, not a property, so configuration binding leaves it alone
+    internal EventMapping? EventMapping;
 
     /// <summary>
     /// Optional. The name of the change source to read changes from, as configured in <see cref="EventMappingConfiguration.Sources"/>.

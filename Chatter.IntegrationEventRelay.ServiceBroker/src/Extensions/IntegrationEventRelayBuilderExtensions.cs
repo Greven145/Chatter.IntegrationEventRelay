@@ -2,12 +2,14 @@ using Chatter.CQRS;
 using Chatter.IntegrationEventRelay.Core.Abstractions;
 using Chatter.IntegrationEventRelay.Core.Builder;
 using Chatter.IntegrationEventRelay.Core.Configuration;
+using Chatter.IntegrationEventRelay.Core.Mapping;
 using Chatter.IntegrationEventRelay.ServiceBroker.Handlers;
 using Chatter.SqlChangeFeed;
 using Chatter.SqlChangeFeed.Configuration;
 using Chatter.SqlChangeFeed.DependencyInjection;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Chatter.IntegrationEventRelay.ServiceBroker.Extensions;
 
@@ -39,27 +41,34 @@ public static class IntegrationEventRelayBuilderExtensions
 				throw new ArgumentException($"Source event type '{sourceType.FullName}' is mapped to more than one SQL Service Broker table or source ({string.Join("; ", feeds.Select(f => $"source '{f.SourceName}', database '{f.DatabaseName}', table '{f.TableName}'"))}). " +
 					"SqlChangeFeed creates one queue per source event type, so use a separate source event type for each table.");
 
-			var feed = feeds[0];
-			var bindingType = typeof(ServiceBrokerBinding<>).MakeGenericType(sourceType);
-			builder.Services.AddSingleton(bindingType, Activator.CreateInstance(bindingType, feed.SourceName, new SourceTable(feed.TableName, Database: feed.DatabaseName))!);
-
-			foreach (var operation in mappingsForType.Select(m => m.SourceChangeType).Distinct())
-			{
-				var (rowEvent, handler) = operation switch
-				{
-					RowOperation.Insert => (typeof(RowInsertedEvent<>), typeof(RowInsertedEventHandler<>)),
-					RowOperation.Update => (typeof(RowUpdatedEvent<>), typeof(RowUpdatedEventHandler<>)),
-					RowOperation.Delete => (typeof(RowDeletedEvent<>), typeof(RowDeletedEventHandler<>)),
-					_ => throw new ArgumentOutOfRangeException(nameof(EventMappingConfigurationItem.SourceChangeType), operation, "Unknown row operation")
-				};
-				builder.Services.AddTransient(typeof(IMessageHandler<>).MakeGenericType(rowEvent.MakeGenericType(sourceType)), handler.MakeGenericType(sourceType));
-			}
-
-			builder.ChatterBuilder.AddSqlChangeFeed(sourceType, feed.ConnectionString, feed.DatabaseName, feed.TableName, optionsBuilder);
-			builder.Services.AddSingleton(new ServiceBrokerFeed(sourceType));
+			var source = mappingsForType.First().GetSourceEvent()
+				?? throw new ArgumentException($"Source event type '{sourceType.FullName}' is captured by SQL Service Broker, so it must have a public parameterless constructor.");
+			source.Accept(new FeedRegistrar(builder, feeds[0], mappingsForType.Select(m => m.SourceChangeType).Distinct().ToList(), optionsBuilder));
 		}
 
 		return builder;
+	}
+
+	private sealed class FeedRegistrar(IIntegrationEventRelayBuilder builder, FeedTarget feed, IReadOnlyList<RowOperation> operations, Action<SqlChangeFeedOptionsBuilder>? optionsBuilder) : ISourceEventTypeVisitor
+	{
+		public void Visit<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TSource>() where TSource : class, IMessage, new()
+		{
+			builder.Services.AddSingleton(new ServiceBrokerBinding<TSource>(feed.SourceName, new SourceTable(feed.TableName, Database: feed.DatabaseName)));
+
+			foreach (var operation in operations)
+			{
+				_ = operation switch
+				{
+					RowOperation.Insert => builder.Services.AddTransient<IMessageHandler<RowInsertedEvent<TSource>>, RowInsertedEventHandler<TSource>>(),
+					RowOperation.Update => builder.Services.AddTransient<IMessageHandler<RowUpdatedEvent<TSource>>, RowUpdatedEventHandler<TSource>>(),
+					RowOperation.Delete => builder.Services.AddTransient<IMessageHandler<RowDeletedEvent<TSource>>, RowDeletedEventHandler<TSource>>(),
+					_ => throw new ArgumentOutOfRangeException(nameof(EventMappingConfigurationItem.SourceChangeType), operation, "Unknown row operation")
+				};
+			}
+
+			builder.ChatterBuilder.AddSqlChangeFeed<TSource>(feed.ConnectionString, feed.DatabaseName, feed.TableName, optionsBuilder);
+			builder.Services.AddSingleton(new ServiceBrokerFeed(typeof(TSource)) { Migrate = (provider, token) => provider.UseChangeFeedSqlMigrationsAsync<TSource>(token) });
+		}
 	}
 
 	private static FeedTarget GetFeed(EventMappingConfiguration configuration, EventMappingConfigurationItem mapping)
